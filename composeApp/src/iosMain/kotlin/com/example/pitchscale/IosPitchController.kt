@@ -3,7 +3,9 @@ package com.example.pitchscale
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.viewinterop.UIKitInteropInteractionMode
 import androidx.compose.ui.viewinterop.UIKitInteropProperties
 import androidx.compose.ui.viewinterop.UIKitView
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -29,8 +31,10 @@ import platform.WebKit.WKWebView
 import platform.WebKit.WKWebViewConfiguration
 import platform.darwin.NSObject
 
-@OptIn(ExperimentalForeignApi::class)
-class IosPitchController : PitchEngineController {
+@OptIn(ExperimentalForeignApi::class, ExperimentalComposeUiApi::class)
+class IosPitchController(
+    private val nativeAudio: IosNativeAudioDelegate? = null
+) : PitchEngineController {
 
     private val isRunningState = mutableStateOf(false)
     private val semitonesState = mutableStateOf(0)
@@ -61,13 +65,36 @@ class IosPitchController : PitchEngineController {
         ) {
             val body = didReceiveScriptMessage.body as? Map<*, *> ?: return
             when (body["type"] as? String) {
-                "amplitude" -> {
-                    val amp = (body["amplitude"] as? NSNumber)?.floatValue ?: 0f
-                    amplitudeState.value = amplitudeState.value * 0.65f + amp * 0.35f
+                "m4aSegment" -> {
+                    val b64 = body["m4aBase64"] as? String ?: return
+                    val startSec = (body["startSec"] as? NSNumber)?.doubleValue ?: 0.0
+                    val durationSec = (body["durationSec"] as? NSNumber)?.doubleValue ?: 0.0
+                    val expectedTotalSec = (body["expectedTotalSec"] as? NSNumber)?.doubleValue ?: durationSec
+                    val prependedSec = (body["prependedSec"] as? NSNumber)?.doubleValue ?: 0.0
+                    val overlapSec = (body["overlapSec"] as? NSNumber)?.doubleValue ?: 0.0
+                    nativeAudio?.enqueueM4aSegment(
+                        startSec = startSec,
+                        durationSec = durationSec,
+                        expectedTotalSec = expectedTotalSec,
+                        prependedSec = prependedSec,
+                        overlapSec = overlapSec,
+                        base64M4a = b64
+                    )
                 }
-                "attached" -> {
-                    if (isRunningState.value) {
-                        statusTextState.value = "Active Media Pitch Shifting (Lock-Screen Ready)"
+                "clock" -> {
+                    val time = (body["time"] as? NSNumber)?.doubleValue ?: 0.0
+                    val paused = (body["paused"] as? Boolean)
+                        ?: ((body["paused"] as? NSNumber)?.boolValue ?: true)
+                    val rate = (body["rate"] as? NSNumber)?.doubleValue ?: 1.0
+                    nativeAudio?.updateClock(currentTime = time, isPaused = paused, playbackRate = rate)
+                }
+                "resetTimeline" -> {
+                    nativeAudio?.resetTimeline()
+                }
+                "status" -> {
+                    val msg = body["message"] as? String
+                    if (!msg.isNullOrBlank() && isRunningState.value) {
+                        statusTextState.value = msg
                     }
                 }
             }
@@ -99,28 +126,35 @@ class IosPitchController : PitchEngineController {
 
     override fun selectMode(modeId: String) {
         selectedModeState.value = modeId
+        nativeAudio?.resetTimeline()
         val url = NSURL.URLWithString(urlForMode(modeId)) ?: return
         webView?.loadRequest(NSURLRequest.requestWithURL(url))
     }
 
     override fun startEngine() {
-        configureBackgroundAudioSession()
         isRunningState.value = true
-        statusTextState.value = "Active Media Pitch Shifting"
-        evalJs("window.__PitchScalerEngine && window.__PitchScalerEngine.setEnabled(true);")
-        evalJs("window.__PitchScalerEngine && window.__PitchScalerEngine.setSemitones(${semitonesState.value});")
+        statusTextState.value = "Active Pitch Shifting (Native SoundTouch)"
+        nativeAudio?.start(semitones = semitonesState.value.toDouble())
+        evalJs(
+            "if (window.__PitchScalerEngine) {" +
+                "window.__PitchScalerEngine.setSemitones(${semitonesState.value});" +
+                "window.__PitchScalerEngine.setEnabled(true);" +
+            "}"
+        )
     }
 
     override fun stopEngine() {
         isRunningState.value = false
         amplitudeState.value = 0f
         statusTextState.value = "Play music below, then tap Start"
+        nativeAudio?.stop()
         evalJs("window.__PitchScalerEngine && window.__PitchScalerEngine.setEnabled(false);")
     }
 
     override fun setSemitones(value: Int) {
         val clamped = PitchConfig.clampSemitones(value)
         semitonesState.value = clamped
+        nativeAudio?.setSemitones(semitones = clamped.toDouble())
         evalJs("window.__PitchScalerEngine && window.__PitchScalerEngine.setSemitones($clamped);")
     }
 
@@ -133,12 +167,22 @@ class IosPitchController : PitchEngineController {
         UIKitView(
             modifier = Modifier.fillMaxSize(),
             properties = UIKitInteropProperties(
-                isInteractive = true,
+                interactionMode = UIKitInteropInteractionMode.NonCooperative,
                 isNativeAccessibilityEnabled = true
             ),
             factory = {
                 val contentController = WKUserContentController()
                 contentController.addScriptMessageHandler(bridgeHandler, name = "pitchScalerBridge")
+
+                if (nativeAudio != null) {
+                    contentController.addUserScript(
+                        WKUserScript(
+                            source = "window.__PITCH_SCALER_HAS_NATIVE_DSP = true;",
+                            injectionTime = WKUserScriptInjectionTime.WKUserScriptInjectionTimeAtDocumentStart,
+                            forMainFrameOnly = false
+                        )
+                    )
+                }
 
                 val workletLoader = loadBundledResource("worklet-loader", "js")
                 val engineJs = loadBundledResource("pitch-engine", "js")

@@ -107,25 +107,123 @@ fun PitchScalerDashboard(controller: PitchEngineController) {
         )
     }
 
-    val compact = controller.hasEmbeddedPlayer
+    if (controller.hasEmbeddedPlayer) {
+        // Full-screen embedded browser + compact bottom control dock (iOS)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(DarkBg)
+                .safeDrawingPadding()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                controller.PlatformMainContent()
+            }
+
+            // Compact footer bar: [App switch pills + Pitch readout] & [- / + / Start-Stop]
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF141418))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (controller.modeOptions.isNotEmpty()) {
+                        ModeSelectorRow(
+                            options = controller.modeOptions,
+                            selectedId = selectedMode,
+                            onSelect = { controller.selectMode(it) }
+                        )
+                    }
+                    Text(
+                        text = if (semitones > 0) "+$semitones st" else "$semitones st",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isRunning && semitones != 0) NeonCyan else Color.White
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularControlButton(
+                        symbol = "-",
+                        enabled = isRunning,
+                        size = 44.dp,
+                        onClick = { controller.decrementSemitones() }
+                    )
+
+                    CircularControlButton(
+                        symbol = "+",
+                        enabled = isRunning,
+                        size = 44.dp,
+                        onClick = { controller.incrementSemitones() }
+                    )
+
+                    val powerGradient = if (isRunning) {
+                        Brush.linearGradient(listOf(NeonRed, Color(0xFFFF5252)))
+                    } else {
+                        Brush.linearGradient(listOf(NeonCyan, NeonBlue))
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .height(44.dp)
+                            .weight(1f)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(powerGradient)
+                            .clickable {
+                                if (isRunning) {
+                                    controller.stopEngine()
+                                } else if (controller.startRoutingNotice != null) {
+                                    showRoutingAlert.value = true
+                                } else {
+                                    controller.startEngine()
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isRunning) "STOP ENGINE" else "START ENGINE",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            letterSpacing = 0.8.sp
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(DarkBg)
             .safeDrawingPadding()
-            .padding(horizontal = if (compact) 16.dp else 24.dp, vertical = if (compact) 12.dp else 24.dp),
+            .padding(horizontal = 24.dp, vertical = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         // Header + Mode selector
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(top = if (compact) 4.dp else 16.dp)
+            modifier = Modifier.padding(top = 16.dp)
         ) {
             Text(
                 text = "PITCH SCALER",
-                fontSize = if (compact) 20.sp else 24.sp,
+                fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color.White,
                 fontFamily = FontFamily.SansSerif,
@@ -148,59 +246,32 @@ fun PitchScalerDashboard(controller: PitchEngineController) {
             }
         }
 
-        // Center content: either full SiriWaveform (Android) or Embedded Browser + compact waveform (iOS)
-        if (compact) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .clip(RoundedCornerShape(16.dp))
-                        .border(1.dp, Color(0xFF2E2E38), RoundedCornerShape(16.dp))
-                ) {
-                    controller.PlatformMainContent()
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                SiriWaveform(
-                    amplitude = amplitude,
-                    isRunning = isRunning,
-                    height = 56.dp
-                )
-            }
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.Center
-            ) {
-                SiriWaveform(
-                    amplitude = amplitude,
-                    isRunning = isRunning,
-                    height = 220.dp
-                )
-            }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            contentAlignment = Alignment.Center
+        ) {
+            SiriWaveform(
+                amplitude = amplitude,
+                isRunning = isRunning,
+                height = 220.dp
+            )
         }
 
         // Pitch controls + Power button
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(bottom = if (compact) 8.dp else 32.dp)
+            modifier = Modifier.padding(bottom = 32.dp)
         ) {
             Text(
                 text = PitchConfig.formatSemitones(semitones),
-                fontSize = if (compact) 24.sp else 32.sp,
+                fontSize = 32.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color.White
             )
 
-            Spacer(modifier = Modifier.height(if (compact) 12.dp else 24.dp))
+            Spacer(modifier = Modifier.height(24.dp))
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -210,21 +281,21 @@ fun PitchScalerDashboard(controller: PitchEngineController) {
                 CircularControlButton(
                     symbol = "-",
                     enabled = isRunning,
-                    size = if (compact) 56.dp else 72.dp,
+                    size = 72.dp,
                     onClick = { controller.decrementSemitones() }
                 )
 
-                Spacer(modifier = Modifier.width(if (compact) 36.dp else 48.dp))
+                Spacer(modifier = Modifier.width(48.dp))
 
                 CircularControlButton(
                     symbol = "+",
                     enabled = isRunning,
-                    size = if (compact) 56.dp else 72.dp,
+                    size = 72.dp,
                     onClick = { controller.incrementSemitones() }
                 )
             }
 
-            Spacer(modifier = Modifier.height(if (compact) 14.dp else 48.dp))
+            Spacer(modifier = Modifier.height(48.dp))
 
             val powerGradient = if (isRunning) {
                 Brush.linearGradient(listOf(NeonRed, Color(0xFFFF5252)))
@@ -234,8 +305,8 @@ fun PitchScalerDashboard(controller: PitchEngineController) {
 
             Box(
                 modifier = Modifier
-                    .height(if (compact) 48.dp else 56.dp)
-                    .fillMaxWidth(if (compact) 0.85f else 0.7f)
+                    .height(56.dp)
+                    .fillMaxWidth(0.7f)
                     .clip(RoundedCornerShape(28.dp))
                     .background(powerGradient)
                     .clickable {
@@ -396,7 +467,7 @@ fun CircularControlButton(
     ) {
         Text(
             text = symbol,
-            fontSize = 28.sp,
+            fontSize = if (size < 52.dp) 22.sp else 28.sp,
             fontWeight = FontWeight.Light,
             color = textCol
         )

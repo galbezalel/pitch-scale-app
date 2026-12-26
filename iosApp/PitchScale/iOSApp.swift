@@ -13,7 +13,9 @@ struct PitchScaleApp: App {
 
 struct ComposeView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIViewController {
-        MainViewControllerKt.MainViewController()
+        MainViewControllerKt.MainViewControllerWithNativeAudio(
+            nativeAudio: IosNativeSoundTouchEngine.shared
+        )
     }
 
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}

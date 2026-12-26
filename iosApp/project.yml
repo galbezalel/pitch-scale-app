@@ -1,6 +1,6 @@
 name: PitchScale
 options:
-  bundleIdPrefix: com.example.pitchscale
+  bundleIdPrefix: com.galbezalel.pitchscale
   deploymentTarget:
     iOS: "16.0"
   xcodeVersion: "16.0"
@@ -10,6 +10,7 @@ settings:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "2.0"
     CURRENT_PROJECT_VERSION: "2"
+    DEVELOPMENT_TEAM: 74Y8YWL43L
 
 targets:
   PitchScale:
@@ -19,28 +20,49 @@ targets:
       - path: PitchScale
         excludes:
           - "**/*.md"
+      - path: ../native/soundtouch
+        excludes:
+          - "soundtouch_jni.cpp"
+          - "CMakeLists.txt"
+          - "**/*.sln"
+          - "**/*.vcxproj"
+          - "**/Makefile.am"
+          - "**/mmx_optimized.cpp"
+          - "**/sse_optimized.cpp"
       - path: GeneratedResources
         buildPhase: resources
     dependencies:
       - target: PitchScaleSafariExtension
         embed: true
-      - framework: ../composeApp/build/bin/iosSimulatorArm64/debugFramework/ComposeApp.framework
-        embed: false
-        link: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.pitchscale
+        PRODUCT_BUNDLE_IDENTIFIER: com.galbezalel.pitchscale
         INFOPLIST_FILE: PitchScale/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        FRAMEWORK_SEARCH_PATHS:
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: 74Y8YWL43L
+        SWIFT_OBJC_BRIDGING_HEADER: PitchScale/PitchScale-Bridging-Header.h
+        GCC_PREPROCESSOR_DEFINITIONS:
           - "$(inherited)"
-          - "$(SRCROOT)/../composeApp/build/bin/iosSimulatorArm64/debugFramework"
-          - "$(SRCROOT)/../composeApp/build/bin/iosArm64/debugFramework"
+          - "SOUNDTOUCH_INTEGER_SAMPLES=1"
+        GCC_OPTIMIZATION_LEVEL: "3"
+        CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/../native/soundtouch"
+          - "$(SRCROOT)/../native/soundtouch/include"
+          - "$(SRCROOT)/../native/soundtouch/soundtouch"
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-framework"
           - "ComposeApp"
-        CODE_SIGNING_ALLOWED: "NO"
+          - "-lc++"
+        "FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]":
+          - "$(inherited)"
+          - "$(SRCROOT)/../composeApp/build/bin/iosArm64/debugFramework"
+        "FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]":
+          - "$(inherited)"
+          - "$(SRCROOT)/../composeApp/build/bin/iosSimulatorArm64/debugFramework"
 
   PitchScaleSafariExtension:
     type: app-extension
@@ -51,7 +73,8 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.pitchscale.SafariExtension
+        PRODUCT_BUNDLE_IDENTIFIER: com.galbezalel.pitchscale.SafariExtension
         INFOPLIST_FILE: PitchScaleSafariExtension/Info.plist
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: 74Y8YWL43L
         SKIP_INSTALL: "YES"
-        CODE_SIGNING_ALLOWED: "NO"
