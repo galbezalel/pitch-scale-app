@@ -10,6 +10,7 @@ extern "C" {
 void ios_st_init(uint32_t sample_rate);
 void ios_st_set_enabled(int enabled);
 void ios_st_set_semitones(float semitones);
+void ios_st_set_output_latency(double seconds);
 void ios_st_reset_timeline(void);
 void ios_st_update_clock(double media_time, double wall_time, int is_paused, double playback_rate);
 void ios_st_push_segment(

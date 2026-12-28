@@ -28,31 +28,52 @@ public:
     std::vector<std::shared_ptr<PcmSegment>> segments;
 
     std::atomic<uint32_t> engineSR{44100};
-    std::atomic<bool> enabled{false};
+    // The native renderer is the only audible output for captured streams (the web player
+    // plays a silent copy), so it is enabled by default; "engine off" simply means 0 semitones.
+    std::atomic<bool> enabled{true};
     std::atomic<float> targetSemitones{0.0f};
     std::atomic<uint64_t> generation{1};
+    std::atomic<double> outputLatency{0.0};
 
-    // Clock snapshots from JS
+    // Clock snapshot from JS, published with a seqlock so the render thread never reads a torn pair.
+    std::atomic<uint32_t> clockSeq{0};
     std::atomic<double> jsMediaTime{0.0};
     std::atomic<double> jsWallTime{0.0};
     std::atomic<bool> jsPaused{true};
     std::atomic<double> jsRate{1.0};
     std::atomic<bool> hasClock{false};
+    std::atomic<bool> resyncRequested{false};
+    std::atomic<bool> unpauseCheck{false};
+
+    // Clock-writer private state (only touched by ios_st_update_clock / ios_st_reset_timeline on the main thread)
+    double lastClockMedia = 0.0;
+    double lastClockWall = 0.0;
+    double lastClockRate = 1.0;
+    bool lastClockPaused = true;
+    bool lastClockValid = false;
 
     // Audio render-thread private state (never touched outside ios_st_render)
     SoundTouch st;
     float appliedSemitones = 0.0f;
+    float appliedTempo = 1.0f;
     uint32_t appliedSR = 0;
     uint64_t renderedGen = 0;
     double playheadSec = 0.0;
     bool playheadReady = false;
     size_t cachedIdx = 0;
+    double driftLP = 0.0;
+    uint32_t fadeInRemaining = 0;
+    double snapMedia = 0.0;
+    double snapWall = 0.0;
+    double snapRate = 1.0;
+    bool snapPaused = true;
 
     static constexpr size_t kFifoCap = 65536; // power of 2 (~1.48s stereo capacity)
     static constexpr size_t kFifoMask = kFifoCap - 1;
     // Target 4096 frames (~93ms) of pre-rendered SoundTouch output cushion so try_lock()
     // never starves the CoreAudio thread while a background decode inserts a segment.
     static constexpr size_t kTargetCushionFrames = 4096;
+    static constexpr uint32_t kFadeFrames = 256;
 
     std::vector<float> fifoL;
     std::vector<float> fifoR;
@@ -194,6 +215,49 @@ public:
         outR = r0;
     }
 
+    void loadClockSnapshot() {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            uint32_t s1 = clockSeq.load(std::memory_order_acquire);
+            if (s1 & 1u) continue;
+            double m = jsMediaTime.load(std::memory_order_relaxed);
+            double w = jsWallTime.load(std::memory_order_relaxed);
+            double r = jsRate.load(std::memory_order_relaxed);
+            bool p = jsPaused.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            uint32_t s2 = clockSeq.load(std::memory_order_relaxed);
+            if (s1 == s2) {
+                snapMedia = m;
+                snapWall = w;
+                snapRate = r;
+                snapPaused = p;
+                return;
+            }
+        }
+        // Writer busy: keep the previous snapshot (never spin on the real-time thread)
+    }
+
+    void setTempoIfNeeded(float tempo) {
+        if (tempo != appliedTempo) {
+            appliedTempo = tempo;
+            st.setTempo(tempo);
+        }
+    }
+
+    void hardResync(double targetTime) {
+        playheadSec = targetTime;
+        playheadReady = true;
+        clearFifo();
+        st.clear();
+        driftLP = 0.0;
+        setTempoIfNeeded(1.0f);
+        fadeInRemaining = kFadeFrames;
+    }
+
+    static void writeSilence(float* outL, float* outR, uint32_t numFrames) {
+        std::memset(outL, 0, numFrames * sizeof(float));
+        std::memset(outR, 0, numFrames * sizeof(float));
+    }
+
     void render(float* outL, float* outR, uint32_t numFrames, double nowWallTime) {
         if (!outL || !outR || numFrames == 0) return;
 
@@ -219,42 +283,60 @@ public:
             st.setPitchSemiTones(desiredSt);
         }
 
+        loadClockSnapshot();
+
         if (!enabled.load(std::memory_order_relaxed) ||
-            jsPaused.load(std::memory_order_relaxed) ||
-            !hasClock.load(std::memory_order_relaxed)) {
-            std::memset(outL, 0, numFrames * sizeof(float));
-            std::memset(outR, 0, numFrames * sizeof(float));
+            !hasClock.load(std::memory_order_acquire) ||
+            snapPaused) {
+            // Keep FIFO + SoundTouch state intact: on resume the buffered audio is exactly
+            // the audio right after the pause point (verified by the unpause drift check below).
+            writeSilence(outL, outR, numFrames);
             return;
         }
 
-        double rate = jsRate.load(std::memory_order_relaxed);
-        double elapsed = std::max(0.0, nowWallTime - jsWallTime.load(std::memory_order_relaxed));
-        double targetTime = jsMediaTime.load(std::memory_order_relaxed) + elapsed * rate;
+        const double rate = snapRate;
+        // Audio rendered now is heard after the hardware output latency (e.g. ~150ms on AirPods),
+        // so render the media time that will be current at that moment.
+        const double latency = outputLatency.load(std::memory_order_relaxed);
+        const double elapsed = std::max(0.0, (nowWallTime + latency) - snapWall);
+        const double targetTime = snapMedia + elapsed * rate;
 
         // Total buffered latency = FIFO frames + SoundTouch internal pipeline frames
-        double stInternalFrames = static_cast<double>(st.numSamples() + st.numUnprocessedSamples());
-        double pipelineDelaySec = (static_cast<double>(fifoAvailable()) + stInternalFrames) / static_cast<double>(sr);
-        double audibleTime = playheadSec - pipelineDelaySec;
-        double drift = targetTime - audibleTime;
+        const double stInternalFrames = static_cast<double>(st.numSamples() + st.numUnprocessedSamples());
+        const double pipelineDelaySec = (static_cast<double>(fifoAvailable()) + stInternalFrames) / static_cast<double>(sr);
+        const double drift = targetTime - (playheadSec - pipelineDelaySec);
 
-        // Only snap on initial playback start or an actual user seek (> 1.2s jump).
-        // During normal continuous playback, advance monotonically at exact hardware sample clock!
-        if (!playheadReady || std::fabs(drift) > 1.2) {
-            playheadSec = targetTime;
-            playheadReady = true;
-            clearFifo();
-            st.clear();
+        const bool resyncFlag = resyncRequested.exchange(false, std::memory_order_acq_rel);
+        const bool unpauseFlag = unpauseCheck.exchange(false, std::memory_order_acq_rel);
+        bool needResync = !playheadReady || resyncFlag || std::fabs(drift) > 0.5;
+        if (unpauseFlag && std::fabs(drift) > 0.08) {
+            needResync = true;
         }
 
-        // Non-blocking try_lock on real-time thread: if decode thread holds segMutex for ~0.05ms,
+        if (needResync) {
+            hardResync(targetTime);
+        } else {
+            // Low-pass the drift so message-delivery jitter never causes audible corrections
+            driftLP += (drift - driftLP) * 0.05;
+        }
+
+        const bool bypass = (std::fabs(appliedSemitones) < 0.01f);
+        double corr = 0.0;
+        if (std::fabs(driftLP) > 0.03) {
+            corr = driftLP * 0.25;
+        }
+
+        // Non-blocking try_lock on real-time thread: if decode thread holds segMutex briefly,
         // we simply consume from our 93ms FIFO cushion without blocking CoreAudio!
         if (segMutex.try_lock()) {
             if (!segments.empty()) {
-                const double dt = rate / static_cast<double>(sr);
                 const size_t wantInFifo = std::max<size_t>(numFrames + 512, kTargetCushionFrames);
-                const bool bypass = (std::fabs(appliedSemitones) < 0.01f);
 
                 if (bypass) {
+                    setTempoIfNeeded(1.0f);
+                    // Tiny (<0.3%) varispeed nudge keeps long-term sync without audible pitch change
+                    const double nudge = std::max(-0.003, std::min(0.003, corr * 0.4));
+                    const double dt = rate * (1.0 + nudge) / static_cast<double>(sr);
                     while (fifoAvailable() < wantInFifo) {
                         float l = 0.0f, r = 0.0f;
                         readTimelineLocked(playheadSec, l, r);
@@ -262,6 +344,17 @@ public:
                         playheadSec += dt;
                     }
                 } else {
+                    // Correct drift via SoundTouch tempo (WSOLA) so pitch is never affected
+                    float desiredTempo = 1.0f;
+                    if (corr != 0.0) {
+                        desiredTempo = static_cast<float>(1.0 + std::max(-0.015, std::min(0.015, corr)));
+                    }
+                    if (std::fabs(desiredTempo - appliedTempo) > 0.0015f ||
+                        (desiredTempo == 1.0f && appliedTempo != 1.0f)) {
+                        setTempoIfNeeded(desiredTempo);
+                    }
+
+                    const double dt = rate / static_cast<double>(sr);
                     constexpr uint32_t kChunk = 512;
                     int maxIters = 12;
                     while (fifoAvailable() < wantInFifo && maxIters-- > 0) {
@@ -286,18 +379,26 @@ public:
             segMutex.unlock();
         }
 
-        size_t avail = fifoAvailable();
-        uint32_t toPop = static_cast<uint32_t>(std::min<size_t>(numFrames, avail));
+        const size_t avail = fifoAvailable();
+        const uint32_t toPop = static_cast<uint32_t>(std::min<size_t>(numFrames, avail));
+        constexpr float invFade = 1.0f / static_cast<float>(kFadeFrames);
         for (uint32_t i = 0; i < toPop; ++i) {
             size_t idx = (fifoRead + i) & kFifoMask;
-            outL[i] = fifoL[idx];
-            outR[i] = fifoR[idx];
+            float g = 1.0f;
+            if (fadeInRemaining > 0) {
+                g = 1.0f - static_cast<float>(fadeInRemaining) * invFade;
+                --fadeInRemaining;
+            }
+            outL[i] = fifoL[idx] * g;
+            outR[i] = fifoR[idx] * g;
         }
         fifoRead += toPop;
 
         if (toPop < numFrames) {
             std::memset(outL + toPop, 0, (numFrames - toPop) * sizeof(float));
             std::memset(outR + toPop, 0, (numFrames - toPop) * sizeof(float));
+            // Fade back in after an underrun instead of clicking
+            fadeInRemaining = kFadeFrames;
         }
     }
 };
@@ -322,31 +423,63 @@ void ios_st_set_semitones(float semitones) {
     gIosPlayer.targetSemitones.store(semitones, std::memory_order_relaxed);
 }
 
+void ios_st_set_output_latency(double seconds) {
+    double clamped = std::max(0.0, std::min(0.5, seconds));
+    gIosPlayer.outputLatency.store(clamped, std::memory_order_relaxed);
+}
+
 void ios_st_reset_timeline(void) {
     std::lock_guard<std::mutex> lock(gIosPlayer.segMutex);
     gIosPlayer.segments.clear();
     gIosPlayer.cachedIdx = 0;
     gIosPlayer.hasClock.store(false, std::memory_order_relaxed);
+    gIosPlayer.lastClockValid = false;
     gIosPlayer.generation.fetch_add(1, std::memory_order_release);
 }
 
 void ios_st_update_clock(double media_time, double wall_time, int is_paused, double playback_rate) {
-    gIosPlayer.jsMediaTime.store(media_time, std::memory_order_relaxed);
-    gIosPlayer.jsWallTime.store(wall_time, std::memory_order_relaxed);
-    gIosPlayer.jsPaused.store(is_paused != 0, std::memory_order_relaxed);
-    gIosPlayer.jsRate.store(playback_rate > 0.1 ? playback_rate : 1.0, std::memory_order_relaxed);
-    gIosPlayer.hasClock.store(true, std::memory_order_release);
+    auto& p = gIosPlayer;
+    const bool paused = is_paused != 0;
+    const double rate = playback_rate > 0.1 ? playback_rate : 1.0;
 
-    std::lock_guard<std::mutex> lock(gIosPlayer.segMutex);
-    if (gIosPlayer.segments.size() > 24) {
-        auto& segs = gIosPlayer.segments;
+    // Detect resume-from-pause / stall and user seeks so the renderer re-locks immediately
+    if (p.lastClockValid) {
+        if (p.lastClockPaused && !paused) {
+            p.unpauseCheck.store(true, std::memory_order_release);
+        } else if (!p.lastClockPaused && !paused) {
+            const double predicted = p.lastClockMedia + (wall_time - p.lastClockWall) * p.lastClockRate;
+            if (std::fabs(media_time - predicted) > 0.6) {
+                p.resyncRequested.store(true, std::memory_order_release);
+            }
+        }
+    }
+    p.lastClockMedia = media_time;
+    p.lastClockWall = wall_time;
+    p.lastClockRate = rate;
+    p.lastClockPaused = paused;
+    p.lastClockValid = true;
+
+    // Seqlock publish
+    const uint32_t s = p.clockSeq.load(std::memory_order_relaxed);
+    p.clockSeq.store(s + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    p.jsMediaTime.store(media_time, std::memory_order_relaxed);
+    p.jsWallTime.store(wall_time, std::memory_order_relaxed);
+    p.jsPaused.store(paused, std::memory_order_relaxed);
+    p.jsRate.store(rate, std::memory_order_relaxed);
+    p.clockSeq.store(s + 2, std::memory_order_release);
+    p.hasClock.store(true, std::memory_order_release);
+
+    std::lock_guard<std::mutex> lock(p.segMutex);
+    if (p.segments.size() > 24) {
+        auto& segs = p.segments;
         segs.erase(
             std::remove_if(segs.begin(), segs.end(), [media_time](const std::shared_ptr<PcmSegment>& s) {
                 return s->endSec < media_time - 25.0 || s->startSec > media_time + 180.0;
             }),
             segs.end()
         );
-        gIosPlayer.cachedIdx = 0;
+        p.cachedIdx = 0;
     }
 }
 
@@ -370,19 +503,25 @@ void ios_st_push_segment(
     seg->left.assign(left, left + num_frames);
     seg->right.assign(right, right + num_frames);
 
-    std::lock_guard<std::mutex> lock(gIosPlayer.segMutex);
-    auto& segs = gIosPlayer.segments;
-    segs.erase(
-        std::remove_if(segs.begin(), segs.end(), [start_sec, end_sec](const std::shared_ptr<PcmSegment>& ex) {
-            return ex->startSec < end_sec - 0.02 && ex->endSec > start_sec + 0.02;
-        }),
-        segs.end()
-    );
-    segs.push_back(std::move(seg));
-    std::sort(segs.begin(), segs.end(), [](const std::shared_ptr<PcmSegment>& a, const std::shared_ptr<PcmSegment>& b) {
-        return a->startSec < b->startSec;
-    });
-    gIosPlayer.cachedIdx = 0;
+    std::vector<std::shared_ptr<PcmSegment>> evicted;
+    {
+        std::lock_guard<std::mutex> lock(gIosPlayer.segMutex);
+        auto& segs = gIosPlayer.segments;
+        for (auto it = segs.begin(); it != segs.end();) {
+            if ((*it)->startSec < end_sec - 0.02 && (*it)->endSec > start_sec + 0.02) {
+                evicted.push_back(std::move(*it));
+                it = segs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        segs.push_back(std::move(seg));
+        std::sort(segs.begin(), segs.end(), [](const std::shared_ptr<PcmSegment>& a, const std::shared_ptr<PcmSegment>& b) {
+            return a->startSec < b->startSec;
+        });
+        gIosPlayer.cachedIdx = 0;
+    }
+    // `evicted` PCM buffers (~3.5MB each) are freed here, outside the lock
 }
 
 void ios_st_render(float* out_left, float* out_right, uint32_t num_frames, double now_wall_time) {
